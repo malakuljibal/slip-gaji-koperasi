@@ -258,6 +258,7 @@ function onSelectWorkerFromDb() {
   const rateKgEl = document.getElementById('calcRateKg');
   const qtyKgEl = document.getElementById('calcQtyKg');
   const rateHokEl = document.getElementById('calcRateHok');
+  const qtyHokEl = document.getElementById('calcQtyHok') || document.getElementById('calcDaysHok');
 
   if (w.role.includes('Pemetik')) {
     if (coaEl) coaEl.value = '402';
@@ -273,10 +274,12 @@ function onSelectWorkerFromDb() {
     if (coaEl) coaEl.value = '404';
     if (modeEl) modeEl.value = 'harian_hok';
     if (rateHokEl) rateHokEl.value = w.rate || appSettings.defaultRatePengawas;
+    if (qtyHokEl && w.lastDays && w.lastDays > 0) qtyHokEl.value = w.lastDays;
   } else if (w.role.includes('Penjemur')) {
     if (coaEl) coaEl.value = '405';
     if (modeEl) modeEl.value = 'harian_hok';
     if (rateHokEl) rateHokEl.value = w.rate || 125000;
+    if (qtyHokEl && w.lastDays && w.lastDays > 0) qtyHokEl.value = w.lastDays;
   } else if (w.role.includes('Pemarasan')) {
     if (coaEl) coaEl.value = '407';
     if (modeEl) modeEl.value = 'borongan_lahan';
@@ -1106,20 +1109,20 @@ function restoreDataJSON(event) {
 
 // ================= SYNC WITH GOOGLE SHEETS =================
 function syncWithGoogleSheets() {
-  alert('Memulai sinkronisasi data dari Google Sheets...');
+  showToast("⏳ Memulai sinkronisasi dari Rekap Pembayaran Google Sheets...");
 
   const docId = "1rgSWAGeef9o2D-Eru6v2dzuTm_W8MMeb86Bt_Quo6Rk";
   const t = new Date().getTime();
   const urlPekerja = `https://docs.google.com/spreadsheets/d/${docId}/gviz/tq?tqx=out:csv&sheet=Database%20Pekerja&_t=${t}`;
-  const urlPemetik = `https://docs.google.com/spreadsheets/d/${docId}/gviz/tq?tqx=out:csv&sheet=Pembayaran%20Pemetik&_t=${t}`;
+  const urlRekap = `https://docs.google.com/spreadsheets/d/${docId}/gviz/tq?tqx=out:csv&sheet=Rekap%20Pembayaran&_t=${t}`;
 
   function performSync() {
     let csvPekerja = "";
-    let csvPemetik = "";
+    let csvRekap = "";
 
     if (typeof AndroidPrint !== 'undefined' && AndroidPrint.fetchUrlText) {
       csvPekerja = AndroidPrint.fetchUrlText(urlPekerja);
-      csvPemetik = AndroidPrint.fetchUrlText(urlPemetik);
+      csvRekap = AndroidPrint.fetchUrlText(urlRekap);
     }
 
     if (!csvPekerja || csvPekerja.trim().length === 0) {
@@ -1127,11 +1130,11 @@ function syncWithGoogleSheets() {
         .then(r => r.text())
         .then(textPekerja => {
           csvPekerja = textPekerja;
-          return fetch(urlPemetik).then(r2 => r2.text());
+          return fetch(urlRekap).then(r2 => r2.text());
         })
-        .then(textPemetik => {
-          csvPemetik = textPemetik;
-          processParsedData(csvPekerja, csvPemetik);
+        .then(textRekap => {
+          csvRekap = textRekap;
+          processParsedData(csvPekerja, csvRekap);
         })
         .catch(err => {
           alert('❌ Gagal sinkronisasi: Tidak dapat mengakses data Google Sheets. Cek koneksi internet.');
@@ -1139,10 +1142,10 @@ function syncWithGoogleSheets() {
       return;
     }
 
-    processParsedData(csvPekerja, csvPemetik);
+    processParsedData(csvPekerja, csvRekap);
   }
 
-  function processParsedData(csvPekerja, csvPemetik) {
+  function processParsedData(csvPekerja, csvRekap) {
     let linesP = csvPekerja.split('\n');
     let newWorkers = [];
 
@@ -1172,35 +1175,54 @@ function syncWithGoogleSheets() {
             rate: defaultRate,
             status: status || "Aktif",
             lastKg: 0,
+            lastDays: 0,
             lastKasbon: 0
           });
         }
       }
     });
 
-    if (csvPemetik && csvPemetik.trim().length > 0) {
-      let linesM = csvPemetik.split('\n');
-      linesM.forEach(line => {
+    if (csvRekap && csvRekap.trim().length > 0) {
+      let linesR = csvRekap.split('\n');
+      linesR.forEach(line => {
         const fields = line.split('","').map(f => f.replace(/^"|"$/g, '').trim());
         if (fields.length >= 3) {
-          const no = fields[1];
           const name = fields[2];
 
-          let p2Kg = fields.length >= 9 ? (parseFloat(fields[8]) || 0) : 0;
-          let p1Kg = fields.length >= 5 ? (parseFloat(fields[4]) || 0) : 0;
+          if (name && name.trim().length > 1 && !name.includes('REKAPITULASI') && !name.includes('Nama Pekerja') && !name.includes('Nama Pemetik') && !name.includes('Total')) {
+            let matchWorker = newWorkers.find(w => w.name.toLowerCase() === name.toLowerCase() || w.name.toLowerCase().includes(name.toLowerCase()) || name.toLowerCase().includes(w.name.toLowerCase()));
 
-          let p2KasbonRaw = fields.length >= 11 ? fields[10] : "";
-          let p1KasbonRaw = fields.length >= 7 ? fields[6] : "";
-
-          let activeKg = p2Kg > 0 ? p2Kg : p1Kg;
-          let activeKasbonRaw = p2Kg > 0 ? p2KasbonRaw : p1KasbonRaw;
-          let kasbonAmt = parseFloat((activeKasbonRaw || "").replace(/[^0-9.]/g, '')) || 0;
-
-          if (name && (activeKg > 0 || kasbonAmt > 0)) {
-            let matchWorker = newWorkers.find(w => w.name.toLowerCase() === name.toLowerCase());
             if (matchWorker) {
-              matchWorker.lastKg = activeKg;
-              matchWorker.lastKasbon = kasbonAmt;
+              // Parse Borongan Pemetik (Fields 4, 8, 14 for kg; 6, 12, 18 for kasbon)
+              let p1Kg = parseFloat((fields[4] || "").replace(/,/g, '')) || 0;
+              let p1Kasbon = parseFloat((fields[6] || "").replace(/[^0-9.]/g, '')) || 0;
+
+              let p2Kg = parseFloat((fields[8] || "").replace(/,/g, '')) || 0;
+              let p2Kasbon = parseFloat((fields[12] || "").replace(/[^0-9.]/g, '')) || 0;
+
+              let p3Kg = parseFloat((fields[14] || "").replace(/,/g, '')) || 0;
+              let p3Kasbon = parseFloat((fields[18] || "").replace(/[^0-9.]/g, '')) || 0;
+
+              // Parse HOK / Hari for Pengawas / Penjemur (Fields 6, 14 for HOK days; 9, 17 for kasbon)
+              let hok1 = parseFloat(fields[6]) || 0;
+              let hokRate1 = parseFloat((fields[7] || "").replace(/[^0-9.]/g, '')) || 0;
+              let hokKasbon1 = parseFloat((fields[9] || "").replace(/[^0-9.]/g, '')) || 0;
+
+              let hok2 = parseFloat(fields[14]) || 0;
+              let hokKasbon2 = parseFloat((fields[17] || "").replace(/[^0-9.]/g, '')) || 0;
+
+              if (hok1 > 0 || hok2 > 0) {
+                let activeHok = hok2 > 0 ? hok2 : hok1;
+                let activeHokKasbon = hok2 > 0 ? hokKasbon2 : hokKasbon1;
+                matchWorker.lastDays = activeHok;
+                if (hokRate1 > 0) matchWorker.rate = hokRate1;
+                if (activeHokKasbon > 0) matchWorker.lastKasbon = activeHokKasbon;
+              } else {
+                let activeKg = p3Kg > 0 ? p3Kg : (p2Kg > 0 ? p2Kg : p1Kg);
+                let activeKasbon = p3Kg > 0 ? p3Kasbon : (p2Kg > 0 ? p2Kasbon : p1Kasbon);
+                if (activeKg > 0) matchWorker.lastKg = activeKg;
+                if (activeKasbon > 0) matchWorker.lastKasbon = activeKasbon;
+              }
             }
           }
         }
@@ -1218,7 +1240,7 @@ function syncWithGoogleSheets() {
     renderWorkersTable();
     renderDashboard();
 
-    alert(`✅ Sinkronisasi Google Sheets Berhasil!\n\n• ${workersDb.length} Pekerja Aktif Ter-update langsung dari Google Sheets!`);
+    alert(`✅ Sinkronisasi Google Sheets (Rekap Pembayaran) Berhasil!\n\n• ${workersDb.length} Pekerja Aktif Ter-update!\n• Total Kg Hasil Petik, Hari Kerja (HOK), dan Kasbon Otomatis Terkoneksi ke Slip!`);
   }
 
   setTimeout(performSync, 100);
