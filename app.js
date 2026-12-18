@@ -120,6 +120,13 @@ function initApp() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(err => console.log('SW:', err));
   }
+
+  // Auto-sync Google Sheets silently on startup when online
+  if (navigator.onLine) {
+    setTimeout(() => {
+      syncWithGoogleSheets(true);
+    }, 800);
+  }
 }
 
 if (document.readyState === 'loading') {
@@ -220,7 +227,7 @@ function populateWorkerSelect() {
   const availableWorkers = workersDb.filter(w => {
     if (!w) return false;
     if (w.status && w.status !== 'Aktif') return false;
-    if (regu) return (w.regu || '').toLowerCase().includes(regu);
+    if (regu) return (w.regu || '').toLowerCase() === regu;
     return true;
   });
 
@@ -240,10 +247,12 @@ function onSelectWorkerFromDb() {
   const wNameEl = document.getElementById('workerName');
   const wRoleEl = document.getElementById('workerRole');
   const wReguEl = document.getElementById('workerRegu');
+  const periodEl = document.getElementById('periodText');
 
   if (wNameEl) wNameEl.value = w.name;
   if (wRoleEl) wRoleEl.value = w.role;
   if (wReguEl) wReguEl.value = w.regu || '-';
+  if (periodEl && w.lastPeriodLabel) periodEl.value = w.lastPeriodLabel;
 
   // Set Kasbon if available from Google Sheets sync
   if (w.lastKasbon && w.lastKasbon > 0) {
@@ -260,32 +269,47 @@ function onSelectWorkerFromDb() {
   const rateHokEl = document.getElementById('calcRateHok');
   const qtyHokEl = document.getElementById('calcQtyHok') || document.getElementById('calcDaysHok');
 
+  if (qtyKgEl) qtyKgEl.value = '';
+  if (qtyHokEl) qtyHokEl.value = '';
+
   if (w.role.includes('Pemetik')) {
     if (coaEl) coaEl.value = '402';
     if (modeEl) modeEl.value = 'borongan_kg';
     if (rateKgEl) rateKgEl.value = w.rate || appSettings.defaultRatePemetik;
-    if (qtyKgEl && w.lastKg && w.lastKg > 0) qtyKgEl.value = w.lastKg;
+    if (qtyKgEl) qtyKgEl.value = w.lastKg > 0 ? w.lastKg : 0;
   } else if (w.role.includes('Pencudai') || w.role.includes('Cudai')) {
     if (coaEl) coaEl.value = '403';
     if (modeEl) modeEl.value = 'borongan_kg';
     if (rateKgEl) rateKgEl.value = w.rate || appSettings.defaultRateCudai;
-    if (qtyKgEl && w.lastKg && w.lastKg > 0) qtyKgEl.value = w.lastKg;
+    if (qtyKgEl) qtyKgEl.value = w.lastKg > 0 ? w.lastKg : 0;
   } else if (w.role.includes('Pengawas')) {
     if (coaEl) coaEl.value = '404';
     if (modeEl) modeEl.value = 'harian_hok';
     if (rateHokEl) rateHokEl.value = w.rate || appSettings.defaultRatePengawas;
-    if (qtyHokEl && w.lastDays && w.lastDays > 0) qtyHokEl.value = w.lastDays;
+    if (qtyHokEl) qtyHokEl.value = w.lastDays > 0 ? w.lastDays : 0;
   } else if (w.role.includes('Penjemur')) {
     if (coaEl) coaEl.value = '405';
     if (modeEl) modeEl.value = 'harian_hok';
     if (rateHokEl) rateHokEl.value = w.rate || 125000;
-    if (qtyHokEl && w.lastDays && w.lastDays > 0) qtyHokEl.value = w.lastDays;
+    if (qtyHokEl) qtyHokEl.value = w.lastDays > 0 ? w.lastDays : 0;
   } else if (w.role.includes('Pemarasan')) {
     if (coaEl) coaEl.value = '407';
     if (modeEl) modeEl.value = 'borongan_lahan';
   }
 
   toggleCalcMode();
+
+  // Add extra income rows from Google Sheets (Upah Langsir, Upah Paras, Bonus HOK)
+  if (w.lastLangsir && w.lastLangsir > 0) {
+    incomeItems.push({ desc: "Upah Langsir", amount: w.lastLangsir });
+  }
+  if (w.lastParas && w.lastParas > 0) {
+    incomeItems.push({ desc: "Upah Paras", amount: w.lastParas });
+  }
+  if (w.lastBonus && w.lastBonus > 0) {
+    incomeItems.push({ desc: "Tambahan / Bonus", amount: w.lastBonus });
+  }
+
   renderItemInputs();
   updateReceipt();
 }
@@ -491,7 +515,9 @@ function updateReceipt() {
   const netTotal = totInc - totDed;
   if (document.getElementById('prevTotal')) document.getElementById('prevTotal').innerText = formatRupiah(netTotal);
   if (document.getElementById('prevPaymentMethod')) document.getElementById('prevPaymentMethod').innerText = getVal('paymentMethod', 'Tunai / Cash');
-  if (document.getElementById('prevFooterNote')) document.getElementById('prevFooterNote').innerText = getVal('noteText', appSettings.footerNote);
+  const noteTextVal = getVal('noteText', appSettings.footerNote);
+  if (document.getElementById('prevNote')) document.getElementById('prevNote').innerText = noteTextVal;
+  if (document.getElementById('prevFooterNote')) document.getElementById('prevFooterNote').innerText = noteTextVal;
 }
 
 function resetSlipForm(ask = true) {
@@ -511,22 +537,32 @@ function resetSlipForm(ask = true) {
   const roleW = document.getElementById('workerRole');
   const reguW = document.getElementById('workerRegu');
   const periodW = document.getElementById('periodText');
+  const picW = document.getElementById('picName');
+  const noteW = document.getElementById('noteText');
 
   if (selectW) selectW.value = '';
   if (nameW) nameW.value = '';
   if (roleW) roleW.value = 'Borongan Pemetik';
   if (reguW) reguW.value = '-';
-  if (periodW) periodW.value = '24-30 Nov 2026 (Mingguan)';
+  if (periodW) {
+    const months = ["Januari","Februari","Maret","April","Mei","Juni","Juli","Agustus","September","Oktober","November","Desember"];
+    const now = new Date();
+    periodW.value = `Periode ${months[now.getMonth()]} ${now.getFullYear()}`;
+  }
+  if (picW) picW.value = appSettings.picName;
+  if (noteW) noteW.value = appSettings.footerNote;
 
   const coaEl = document.getElementById('coaSelect');
   const calcModeEl = document.getElementById('calcMode');
   const calcQtyKgEl = document.getElementById('calcQtyKg');
   const calcRateKgEl = document.getElementById('calcRateKg');
+  const calcQtyHokEl = document.getElementById('calcQtyHok');
 
   if (coaEl) coaEl.value = '402';
   if (calcModeEl) calcModeEl.value = 'borongan_kg';
   if (calcQtyKgEl) calcQtyKgEl.value = 0;
   if (calcRateKgEl) calcRateKgEl.value = appSettings.defaultRatePemetik;
+  if (calcQtyHokEl) calcQtyHokEl.value = 0;
 
   incomeItems = [{ desc: "Upah Pemetik (0 kg x Rp 7.000)", amount: 0 }];
   deductionItems = [{ desc: "Kasbon / Pinjaman", amount: 0 }];
@@ -549,6 +585,8 @@ function saveAndPrintSlip() {
   let totDed = deductionItems.reduce((acc, i) => acc + Number(i.amount || 0), 0);
   let netTotal = totInc - totDed;
 
+  const qtyKg = getVal('calcMode') === 'borongan_kg' ? (parseFloat(getVal('calcQtyKg', '0')) || 0) : 0;
+
   const record = {
     id: 'SLIP-' + Date.now(),
     refNo: getVal('refNo'),
@@ -558,10 +596,13 @@ function saveAndPrintSlip() {
     regu: getVal('workerRegu'),
     coaCode: getVal('coaSelect'),
     period: getVal('periodText'),
+    qtyKg: qtyKg,
     grossAmount: totInc,
     kasbonAmount: totDed,
     netAmount: netTotal,
     paymentMethod: getVal('paymentMethod'),
+    picName: getVal('picName', appSettings.picName),
+    note: getVal('noteText', appSettings.footerNote),
     incomeDetails: JSON.parse(JSON.stringify(incomeItems)),
     deductionDetails: JSON.parse(JSON.stringify(deductionItems))
   };
@@ -748,6 +789,8 @@ function printDirectBluetooth() {
   let totDed = deductionItems.reduce((acc, i) => acc + Number(i.amount || 0), 0);
   let netTotal = totInc - totDed;
 
+  const qtyKg = getVal('calcMode') === 'borongan_kg' ? (parseFloat(getVal('calcQtyKg', '0')) || 0) : 0;
+
   const record = {
     id: 'SLIP-' + Date.now(),
     refNo: getVal('refNo'),
@@ -757,10 +800,13 @@ function printDirectBluetooth() {
     regu: getVal('workerRegu'),
     coaCode: getVal('coaSelect'),
     period: getVal('periodText'),
+    qtyKg: qtyKg,
     grossAmount: totInc,
     kasbonAmount: totDed,
     netAmount: netTotal,
     paymentMethod: getVal('paymentMethod'),
+    picName: getVal('picName', appSettings.picName),
+    note: getVal('noteText', appSettings.footerNote),
     incomeDetails: JSON.parse(JSON.stringify(incomeItems)),
     deductionDetails: JSON.parse(JSON.stringify(deductionItems))
   };
@@ -800,52 +846,78 @@ function printDirectBluetooth() {
 
 // ================= DASHBOARD RENDER =================
 function renderDashboard() {
-  let totalPaid = slipHistory.reduce((acc, s) => acc + s.netAmount, 0);
-  let totalKasbon = slipHistory.reduce((acc, s) => acc + s.kasbonAmount, 0);
+  let totalPaid = slipHistory.reduce((acc, s) => acc + (Number(s.netAmount) || 0), 0);
+  let totalKasbon = slipHistory.reduce((acc, s) => acc + (Number(s.kasbonAmount) || 0), 0);
+  let totalKg = slipHistory.reduce((acc, s) => acc + (Number(s.qtyKg) || 0), 0);
 
   const kpiPaid = document.getElementById('kpiTotalPaid');
   const kpiSlip = document.getElementById('kpiSlipCount');
   const kpiKasbon = document.getElementById('kpiTotalKasbon');
+  const kpiKg = document.getElementById('kpiTotalKg');
   const kpiWorkers = document.getElementById('kpiActiveWorkers');
 
   if (kpiPaid) kpiPaid.innerText = formatRupiah(totalPaid);
   if (kpiSlip) kpiSlip.innerText = `${slipHistory.length} slip dicetak`;
   if (kpiKasbon) kpiKasbon.innerText = formatRupiah(totalKasbon);
+  if (kpiKg) kpiKg.innerText = `${totalKg.toLocaleString('id-ID')} kg`;
   if (kpiWorkers) kpiWorkers.innerText = workersDb.filter(w => w.status === 'Aktif').length;
 
   // Realization vs COA Budget Table
-  const tbody = document.getElementById('coaRealizationTbody');
-  if (!tbody) return;
-  tbody.innerHTML = '';
+  const tbody = document.getElementById('coaBudgetTableBody') || document.getElementById('coaRealizationTbody');
+  if (tbody) {
+    tbody.innerHTML = '';
+    const cList = typeof COA_ACCOUNTS !== 'undefined' ? COA_ACCOUNTS : FALLBACK_COA;
+    cList.forEach(coa => {
+      let currentHistoryPaid = slipHistory
+        .filter(s => s.coaCode === coa.code)
+        .reduce((acc, s) => acc + (Number(s.grossAmount) || 0), 0);
 
-  const cList = typeof COA_ACCOUNTS !== 'undefined' ? COA_ACCOUNTS : FALLBACK_COA;
-  cList.forEach(coa => {
-    let currentHistoryPaid = slipHistory
-      .filter(s => s.coaCode === coa.code)
-      .reduce((acc, s) => acc + s.grossAmount, 0);
+      let totalRealization = coa.initialRealization + currentHistoryPaid;
+      let sisa = coa.budget - totalRealization;
+      let pct = coa.budget > 0 ? Math.min(100, Math.round((totalRealization / coa.budget) * 100)) : 100;
+      let badgeClass = pct >= 90 ? 'badge-red' : (pct >= 70 ? 'badge-amber' : 'badge-green');
 
-    let totalRealization = coa.initialRealization + currentHistoryPaid;
-    let pct = coa.budget > 0 ? Math.min(100, Math.round((totalRealization / coa.budget) * 100)) : 0;
-
-    let badgeClass = pct >= 90 ? 'badge-red' : (pct >= 70 ? 'badge-amber' : 'badge-green');
-
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td><strong>${coa.code}</strong></td>
-      <td>${coa.name}</td>
-      <td>${coa.budget > 0 ? formatRupiah(coa.budget) : 'Unbudgeted'}</td>
-      <td style="font-weight: 700; color: var(--primary);">${formatRupiah(totalRealization)}</td>
-      <td>
-        <div style="display: flex; align-items: center; gap: 0.5rem;">
-          <span class="badge ${badgeClass}">${pct}%</span>
-          <div class="progress-track" style="flex: 1;">
-            <div class="progress-fill" style="width: ${pct}%; background: ${pct >= 90 ? 'var(--danger)' : 'var(--primary)'};"></div>
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><strong>${coa.code}</strong></td>
+        <td>${coa.name}</td>
+        <td>${coa.budget > 0 ? formatRupiah(coa.budget) : '-'}</td>
+        <td style="font-weight: 700; color: var(--primary);">${formatRupiah(totalRealization)}</td>
+        <td style="color: ${sisa < 0 ? 'var(--danger)' : 'var(--primary)'}; font-weight: 600;">${coa.budget > 0 ? formatRupiah(sisa) : '-'}</td>
+        <td>
+          <div style="display: flex; align-items: center; gap: 0.5rem;">
+            <span class="badge ${badgeClass}">${coa.budget > 0 ? pct + '%' : 'Non-Budget'}</span>
+            <div class="progress-track" style="flex: 1;">
+              <div class="progress-fill" style="width: ${pct}%; background: ${pct >= 90 ? 'var(--danger)' : 'var(--primary)'};"></div>
+            </div>
           </div>
-        </div>
-      </td>
-    `;
-    tbody.appendChild(tr);
-  });
+        </td>
+      `;
+      tbody.appendChild(tr);
+    });
+  }
+
+  // Recent Transactions Table
+  const recentTbody = document.getElementById('recentTxTableBody');
+  if (recentTbody) {
+    recentTbody.innerHTML = '';
+    if (slipHistory.length === 0) {
+      recentTbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#64748b; padding:1.25rem;">Belum ada slip yang dicetak di sesi ini. Klik "+ Buat Slip Baru" untuk memulai.</td></tr>';
+    } else {
+      slipHistory.slice(0, 5).forEach(s => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><strong>${s.refNo}</strong></td>
+          <td>${s.date}</td>
+          <td>${s.workerName} <span class="badge badge-blue">${s.regu || '-'}</span></td>
+          <td><span class="badge badge-gray">${s.coaCode}</span></td>
+          <td><strong>${formatRupiah(s.netAmount)}</strong></td>
+          <td><button class="btn btn-secondary btn-sm" onclick="loadSlipFromHistory('${s.id}')">🖨️ Muat</button></td>
+        `;
+        recentTbody.appendChild(tr);
+      });
+    }
+  }
 }
 
 // ================= WORKERS TABLE =================
@@ -930,7 +1002,8 @@ function saveNewWorker() {
     regu: getVal('modalWorkerRegu', '-'),
     scheme: getVal('modalWorkerScheme', 'Borongan'),
     rate: parseFloat(getVal('modalWorkerRate', '0')) || 0,
-    status: 'Aktif'
+    status: 'Aktif',
+    isLocalOnly: true
   };
 
   workersDb.unshift(newW);
@@ -959,28 +1032,59 @@ function renderHistoryTable() {
     return matchSearch && matchCoa;
   });
 
-  filtered.forEach((s, idx) => {
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; color:#64748b; padding:1.5rem;">Belum ada data riwayat transaksi.</td></tr>';
+    return;
+  }
+
+  filtered.forEach(s => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td><strong>${s.refNo}</strong></td>
       <td>${s.date}</td>
       <td style="font-weight: 700;">${s.workerName}</td>
-      <td><span class="badge badge-gray">${s.role} (${s.regu})</span></td>
+      <td><span class="badge badge-gray">${s.role} (${s.regu || '-'})</span></td>
       <td><strong>${s.coaCode}</strong></td>
       <td>${formatRupiah(s.grossAmount)}</td>
       <td style="color: var(--danger);">${s.kasbonAmount > 0 ? '-' + formatRupiah(s.kasbonAmount) : '-'}</td>
       <td style="font-weight: 800; color: var(--primary);">${formatRupiah(s.netAmount)}</td>
       <td>
-        <button class="btn btn-danger btn-sm" onclick="deleteHistoryRecord(${idx})">Hapus</button>
+        <div style="display:flex; gap:0.35rem;">
+          <button class="btn btn-secondary btn-sm" onclick="loadSlipFromHistory('${s.id}')">🖨️ Muat</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteHistoryRecord('${s.id}')">✕</button>
+        </div>
       </td>
     `;
     tbody.appendChild(tr);
   });
 }
 
-function deleteHistoryRecord(idx) {
+function loadSlipFromHistory(id) {
+  const s = slipHistory.find(item => item.id === id);
+  if (!s) return;
+
+  switchView('slip');
+  if (document.getElementById('refNo')) document.getElementById('refNo').value = s.refNo;
+  if (document.getElementById('payDate')) document.getElementById('payDate').value = s.date;
+  if (document.getElementById('workerName')) document.getElementById('workerName').value = s.workerName;
+  if (document.getElementById('workerRole')) document.getElementById('workerRole').value = s.role;
+  if (document.getElementById('workerRegu')) document.getElementById('workerRegu').value = s.regu || '-';
+  if (document.getElementById('coaSelect')) document.getElementById('coaSelect').value = s.coaCode;
+  if (document.getElementById('periodText')) document.getElementById('periodText').value = s.period;
+  if (document.getElementById('paymentMethod')) document.getElementById('paymentMethod').value = s.paymentMethod;
+  if (document.getElementById('picName') && s.picName) document.getElementById('picName').value = s.picName;
+  if (document.getElementById('noteText') && s.note) document.getElementById('noteText').value = s.note;
+
+  incomeItems = Array.isArray(s.incomeDetails) ? JSON.parse(JSON.stringify(s.incomeDetails)) : [{ desc: "Upah Kerja", amount: s.grossAmount }];
+  deductionItems = Array.isArray(s.deductionDetails) ? JSON.parse(JSON.stringify(s.deductionDetails)) : [{ desc: "Kasbon", amount: s.kasbonAmount }];
+  renderItemInputs();
+  updateReceipt();
+  showToast(`📄 Slip ${s.refNo} dimuat ke preview.`);
+}
+
+function deleteHistoryRecord(id) {
   if (confirm("Hapus catatan slip ini dari riwayat?")) {
-    slipHistory.splice(idx, 1);
+    slipHistory = slipHistory.filter(s => s.id !== id);
     localStorage.setItem('koperasi_history', JSON.stringify(slipHistory));
     renderHistoryTable();
     renderDashboard();
@@ -1108,8 +1212,46 @@ function restoreDataJSON(event) {
 }
 
 // ================= SYNC WITH GOOGLE SHEETS =================
-function syncWithGoogleSheets() {
-  showToast("⏳ Memulai sinkronisasi dari Rekap Pembayaran Google Sheets...");
+function parseCSVLine(line) {
+  const result = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      result.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  result.push(cur.trim());
+  return result;
+}
+
+function parseNumberID(val) {
+  if (!val) return 0;
+  let s = String(val).trim();
+  if (s === '-' || s === '') return 0;
+  // Remove Rp, spaces, parentheses; keep digits, dot, comma
+  s = s.replace(/Rp|\s|\(|\)/gi, '');
+  // Format in Google Sheets CSV is en-US style: "1,343.30" or "124,600.00" or "Rp 1,000,000"
+  s = s.replace(/,/g, '');
+  const n = parseFloat(s);
+  return isNaN(n) ? 0 : n;
+}
+
+function syncWithGoogleSheets(silent = false) {
+  if (!silent) {
+    showToast("⏳ Memulai sinkronisasi dari Google Sheets...");
+  }
 
   const docId = "1rgSWAGeef9o2D-Eru6v2dzuTm_W8MMeb86Bt_Quo6Rk";
   const t = new Date().getTime();
@@ -1121,23 +1263,27 @@ function syncWithGoogleSheets() {
     let csvRekap = "";
 
     if (typeof AndroidPrint !== 'undefined' && AndroidPrint.fetchUrlText) {
-      csvPekerja = AndroidPrint.fetchUrlText(urlPekerja);
-      csvRekap = AndroidPrint.fetchUrlText(urlRekap);
+      try {
+        csvPekerja = AndroidPrint.fetchUrlText(urlPekerja);
+        csvRekap = AndroidPrint.fetchUrlText(urlRekap);
+      } catch (e) {
+        console.warn("AndroidPrint fetch failed, falling back to fetch()", e);
+      }
     }
 
     if (!csvPekerja || csvPekerja.trim().length === 0) {
-      fetch(urlPekerja)
-        .then(r => r.text())
-        .then(textPekerja => {
-          csvPekerja = textPekerja;
-          return fetch(urlRekap).then(r2 => r2.text());
-        })
-        .then(textRekap => {
-          csvRekap = textRekap;
-          processParsedData(csvPekerja, csvRekap);
+      Promise.all([
+        fetch(urlPekerja).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); }),
+        fetch(urlRekap).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      ])
+        .then(([textPekerja, textRekap]) => {
+          processParsedData(textPekerja, textRekap);
         })
         .catch(err => {
-          alert('❌ Gagal sinkronisasi: Tidak dapat mengakses data Google Sheets. Cek koneksi internet.');
+          console.error("Sync error:", err);
+          if (!silent) {
+            alert('❌ Gagal sinkronisasi: Tidak dapat mengakses data Google Sheets. Cek koneksi internet.');
+          }
         });
       return;
     }
@@ -1146,25 +1292,26 @@ function syncWithGoogleSheets() {
   }
 
   function processParsedData(csvPekerja, csvRekap) {
-    let linesP = csvPekerja.split('\n');
-    let newWorkers = [];
+    const linesP = csvPekerja.replace(/\r/g, '').split('\n');
+    const newWorkers = [];
+    let addedFromRekapCount = 0;
 
     linesP.forEach(line => {
-      const fields = line.split('","').map(f => f.replace(/^"|"$/g, '').trim());
+      if (!line.trim()) return;
+      const fields = parseCSVLine(line);
       if (fields.length >= 3) {
-        const no = fields[1];
-        const name = fields[2];
-        const category = fields.length >= 4 ? fields[3] : "Borongan Pemetik";
-        const regu = fields.length >= 5 ? fields[4] : "-";
-        const schema = fields.length >= 6 ? fields[5] : "Borongan";
-        const status = fields.length >= 7 ? fields[6] : "Aktif";
+        const name = (fields[2] || '').trim();
+        const category = (fields[3] || 'Borongan Pemetik').trim();
+        const regu = (fields[4] || '-').trim() || '-';
+        const schema = (fields[5] || 'Borongan').trim() || 'Borongan';
+        const status = (fields[7] || fields[6] || 'Aktif').trim() || 'Aktif';
 
-        if (name && name !== "Nama Pekerja" && name !== "Nama Pemetik" && name.trim().length > 1) {
-          let defaultRate = 7000;
-          if (category.includes('Pengawas Lapangan') || category.includes('Koperasi')) defaultRate = 150000;
+        if (name && name !== "Nama Pekerja" && name !== "Nama Pemetik" && name.length > 1) {
+          let defaultRate = appSettings.defaultRatePemetik || 7000;
+          if (category.includes('Pengawas Lapangan') || category.includes('Koperasi')) defaultRate = appSettings.defaultRatePengawas || 150000;
           else if (category.includes('Penjemur')) defaultRate = 125000;
-          else if (category.includes('Pengawas Cudai') || category.includes('Malam')) defaultRate = 75000;
-          else if (category.includes('Borongan Cudai')) defaultRate = 1500;
+          else if (category.includes('Pengawas Cudai') || category.includes('Malam')) defaultRate = 125000;
+          else if (category.includes('Cudai')) defaultRate = appSettings.defaultRateCudai || 1500;
 
           newWorkers.push({
             id: "W" + String(newWorkers.length + 1).padStart(3, '0'),
@@ -1173,64 +1320,153 @@ function syncWithGoogleSheets() {
             regu: regu || "-",
             scheme: schema || "Borongan",
             rate: defaultRate,
-            status: status || "Aktif",
+            status: status === "Non-Aktif" ? "Non-Aktif" : "Aktif",
             lastKg: 0,
+            lastLangsir: 0,
+            lastParas: 0,
             lastDays: 0,
-            lastKasbon: 0
+            lastBonus: 0,
+            lastKasbon: 0,
+            lastPeriodLabel: ""
           });
         }
       }
     });
 
     if (csvRekap && csvRekap.trim().length > 0) {
-      let linesR = csvRekap.split('\n');
+      const linesR = csvRekap.replace(/\r/g, '').split('\n');
+      let inHokSection = false;
+
       linesR.forEach(line => {
-        const fields = line.split('","').map(f => f.replace(/^"|"$/g, '').trim());
-        if (fields.length >= 3) {
-          const name = fields[2];
+        if (!line.trim()) return;
+        const fields = parseCSVLine(line);
+        if (fields.length < 4) return;
 
-          if (name && name.trim().length > 1 && !name.includes('REKAPITULASI') && !name.includes('Nama Pekerja') && !name.includes('Nama Pemetik') && !name.includes('Total')) {
-            let matchWorker = newWorkers.find(w => w.name.toLowerCase() === name.toLowerCase() || w.name.toLowerCase().includes(name.toLowerCase()) || name.toLowerCase().includes(w.name.toLowerCase()));
+        const name = (fields[2] || '').trim();
+        const col3 = (fields[3] || '').trim();
 
-            if (matchWorker) {
-              // Parse Borongan Pemetik (Fields 4, 8, 14 for kg; 6, 12, 18 for kasbon)
-              let p1Kg = parseFloat((fields[4] || "").replace(/,/g, '')) || 0;
-              let p1Kasbon = parseFloat((fields[6] || "").replace(/[^0-9.]/g, '')) || 0;
+        if (name === 'Nama Pekerja' || col3 === 'Kategori / Jabatan') {
+          inHokSection = true;
+          return;
+        }
 
-              let p2Kg = parseFloat((fields[8] || "").replace(/,/g, '')) || 0;
-              let p2Kasbon = parseFloat((fields[12] || "").replace(/[^0-9.]/g, '')) || 0;
+        if (!name || name.length <= 1 || name.includes('REKAPITULASI') || name === 'Nama Pemetik' || name.toLowerCase().includes('total')) {
+          return;
+        }
 
-              let p3Kg = parseFloat((fields[14] || "").replace(/,/g, '')) || 0;
-              let p3Kasbon = parseFloat((fields[18] || "").replace(/[^0-9.]/g, '')) || 0;
+        const isHokRow = inHokSection || col3.includes('Pengawas') || col3.includes('Penjemur');
 
-              // Parse HOK / Hari for Pengawas / Penjemur (Fields 6, 14 for HOK days; 9, 17 for kasbon)
-              let hok1 = parseFloat(fields[6]) || 0;
-              let hokRate1 = parseFloat((fields[7] || "").replace(/[^0-9.]/g, '')) || 0;
-              let hokKasbon1 = parseFloat((fields[9] || "").replace(/[^0-9.]/g, '')) || 0;
+        if (isHokRow) {
+          const category = col3 || 'Pengawas Lapangan';
+          let matchWorker = newWorkers.find(w =>
+            w.name.toLowerCase() === name.toLowerCase() &&
+            !w.role.includes('Pemetik')
+          );
 
-              let hok2 = parseFloat(fields[14]) || 0;
-              let hokKasbon2 = parseFloat((fields[17] || "").replace(/[^0-9.]/g, '')) || 0;
+          // Auto-add new HOK worker from Rekap Pembayaran if missing in Database Pekerja
+          if (!matchWorker) {
+            let rateDef = category.includes('Penjemur') ? 125000 : (appSettings.defaultRatePengawas || 150000);
+            matchWorker = {
+              id: "W" + String(newWorkers.length + 1).padStart(3, '0'),
+              name: name,
+              role: category,
+              regu: category,
+              scheme: "Harian",
+              rate: rateDef,
+              status: "Aktif",
+              lastKg: 0, lastLangsir: 0, lastParas: 0,
+              lastDays: 0, lastBonus: 0, lastKasbon: 0, lastPeriodLabel: ""
+            };
+            newWorkers.push(matchWorker);
+            addedFromRekapCount++;
+          }
 
-              if (hok1 > 0 || hok2 > 0) {
-                let activeHok = hok2 > 0 ? hok2 : hok1;
-                let activeHokKasbon = hok2 > 0 ? hokKasbon2 : hokKasbon1;
-                matchWorker.lastDays = activeHok;
-                if (hokRate1 > 0) matchWorker.rate = hokRate1;
-                if (activeHokKasbon > 0) matchWorker.lastKasbon = activeHokKasbon;
-              } else {
-                let activeKg = p3Kg > 0 ? p3Kg : (p2Kg > 0 ? p2Kg : p1Kg);
-                let activeKasbon = p3Kg > 0 ? p3Kasbon : (p2Kg > 0 ? p2Kasbon : p1Kasbon);
-                if (activeKg > 0) matchWorker.lastKg = activeKg;
-                if (activeKasbon > 0) matchWorker.lastKasbon = activeKasbon;
-              }
-            }
+          // HOK Period 1 (cols 6..11) and Period 2 (cols 14..19)
+          const hok1 = parseNumberID(fields[6]);
+          const rate1 = parseNumberID(fields[7]);
+          const kasbon1 = parseNumberID(fields[9]);
+          const bonus1 = parseNumberID(fields[10]);
+
+          const hok2 = parseNumberID(fields[14]);
+          const rate2 = parseNumberID(fields[15]);
+          const kasbon2 = parseNumberID(fields[17]);
+          const bonus2 = parseNumberID(fields[18]);
+
+          if (hok2 > 0 || kasbon2 > 0 || bonus2 > 0) {
+            matchWorker.lastDays = hok2;
+            if (rate2 > 0) matchWorker.rate = rate2;
+            matchWorker.lastKasbon = kasbon2;
+            matchWorker.lastBonus = bonus2;
+            matchWorker.lastPeriodLabel = "Periode HOK 2";
+          } else if (hok1 > 0 || kasbon1 > 0 || bonus1 > 0) {
+            matchWorker.lastDays = hok1;
+            if (rate1 > 0) matchWorker.rate = rate1;
+            matchWorker.lastKasbon = kasbon1;
+            matchWorker.lastBonus = bonus1;
+            matchWorker.lastPeriodLabel = "Periode HOK 1";
+          }
+        } else {
+          // Pemetik row: match by exact name AND regu (if multiple people share the same name across regus)
+          const regu = col3 || '-';
+          let matchWorker = newWorkers.find(w =>
+            w.name.toLowerCase() === name.toLowerCase() &&
+            w.role.includes('Pemetik') &&
+            (w.regu.toLowerCase() === regu.toLowerCase() || w.regu === '-')
+          );
+          if (!matchWorker) {
+            matchWorker = newWorkers.find(w =>
+              w.name.toLowerCase() === name.toLowerCase() &&
+              w.role.includes('Pemetik')
+            );
+          }
+
+          // Auto-add new Pemetik from Rekap Pembayaran if not yet in Database Pekerja!
+          if (!matchWorker) {
+            matchWorker = {
+              id: "W" + String(newWorkers.length + 1).padStart(3, '0'),
+              name: name,
+              role: "Borongan Pemetik",
+              regu: regu,
+              scheme: "Borongan",
+              rate: appSettings.defaultRatePemetik || 7000,
+              status: "Aktif",
+              lastKg: 0, lastLangsir: 0, lastParas: 0,
+              lastDays: 0, lastBonus: 0, lastKasbon: 0, lastPeriodLabel: ""
+            };
+            newWorkers.push(matchWorker);
+            addedFromRekapCount++;
+          } else if (regu && regu !== '-') {
+            matchWorker.regu = regu;
+          }
+
+          // Read all 4 periods
+          const periods = [
+            { label: "Periode 4 (Des 2026)", kg: parseNumberID(fields[20]), langsir: parseNumberID(fields[21]), paras: parseNumberID(fields[22]), kasbon: parseNumberID(fields[24]) },
+            { label: "Periode 3 (Nov 2026)", kg: parseNumberID(fields[14]), langsir: parseNumberID(fields[15]), paras: parseNumberID(fields[16]), kasbon: parseNumberID(fields[18]) },
+            { label: "Periode 2 (Nov 2026)", kg: parseNumberID(fields[8]), langsir: parseNumberID(fields[9]), paras: parseNumberID(fields[10]), kasbon: parseNumberID(fields[12]) },
+            { label: "Periode 1 (Nov 2026)", kg: parseNumberID(fields[4]), langsir: 0, paras: 0, kasbon: parseNumberID(fields[6]) }
+          ];
+
+          const activeP = periods.find(p => p.kg > 0 || p.langsir > 0 || p.paras > 0 || p.kasbon > 0);
+          if (activeP) {
+            matchWorker.lastKg = activeP.kg;
+            matchWorker.lastLangsir = activeP.langsir;
+            matchWorker.lastParas = activeP.paras;
+            matchWorker.lastKasbon = activeP.kasbon;
+            matchWorker.lastPeriodLabel = activeP.label;
           }
         }
       });
     }
 
-    if (newWorkers.length > 0) {
-      workersDb = newWorkers;
+    // Preserve local-only custom workers added manually in the app
+    const localOnlyWorkers = workersDb.filter(w =>
+      w && w.isLocalOnly && !newWorkers.some(nw => nw.name.toLowerCase() === (w.name || '').toLowerCase())
+    );
+    const mergedWorkers = [...newWorkers, ...localOnlyWorkers];
+
+    if (mergedWorkers.length > 0) {
+      workersDb = mergedWorkers;
       localStorage.setItem('koperasi_workers', JSON.stringify(workersDb));
     }
 
@@ -1240,10 +1476,14 @@ function syncWithGoogleSheets() {
     renderWorkersTable();
     renderDashboard();
 
-    alert(`✅ Sinkronisasi Google Sheets (Rekap Pembayaran) Berhasil!\n\n• ${workersDb.length} Pekerja Aktif Ter-update!\n• Total Kg Hasil Petik, Hari Kerja (HOK), dan Kasbon Otomatis Terkoneksi ke Slip!`);
+    if (silent) {
+      showToast(`🔄 Auto-sync GSheets: ${workersDb.length} pekerja siap`);
+    } else {
+      alert(`✅ Sinkronisasi Google Sheets Berhasil!\n\n• Total ${workersDb.length} Pekerja di Database${addedFromRekapCount > 0 ? ` (+${addedFromRekapCount} pekerja baru dari Rekap)` : ''}\n• Data Hasil Petik (4 Periode), Upah Langsir/Paras, HOK, & Kasbon sudah tersinkron!`);
+    }
   }
 
-  setTimeout(performSync, 100);
+  setTimeout(performSync, 50);
 }
 
 // Bluetooth Printer Modal Functions

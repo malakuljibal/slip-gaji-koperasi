@@ -1,4 +1,4 @@
-const CACHE_NAME = 'slip-gaji-erp-v2';
+const CACHE_NAME = 'slip-gaji-erp-v3';
 const ASSETS = [
   './',
   './index.html',
